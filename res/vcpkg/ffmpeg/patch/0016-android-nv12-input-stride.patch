@@ -1,0 +1,181 @@
+diff --git a/libavcodec/mediacodec_wrapper.c b/libavcodec/mediacodec_wrapper.c
+index 06b8504..9f59b0e 100644
+--- a/libavcodec/mediacodec_wrapper.c
++++ b/libavcodec/mediacodec_wrapper.c
+@@ -181,6 +181,7 @@ struct JNIAMediaCodecFields {
+     jmethodID stop_id;
+     jmethodID release_id;
+
++    jmethodID get_input_format_id;
+     jmethodID get_output_format_id;
+
+     jmethodID dequeue_input_buffer_id;
+@@ -236,6 +237,7 @@ static const struct FFJniField jni_amediacodec_mapping[] = {
+         { "android/media/MediaCodec", "stop", "()V", FF_JNI_METHOD, OFFSET(stop_id), 1 },
+         { "android/media/MediaCodec", "release", "()V", FF_JNI_METHOD, OFFSET(release_id), 1 },
+
++        { "android/media/MediaCodec", "getInputFormat", "()Landroid/media/MediaFormat;", FF_JNI_METHOD, OFFSET(get_input_format_id), 0 },
+         { "android/media/MediaCodec", "getOutputFormat", "()Landroid/media/MediaFormat;", FF_JNI_METHOD, OFFSET(get_output_format_id), 1 },
+
+         { "android/media/MediaCodec", "dequeueInputBuffer", "(J)I", FF_JNI_METHOD, OFFSET(dequeue_input_buffer_id), 1 },
+@@ -1683,7 +1685,7 @@ fail:
+     return ret;
+ }
+
+-static FFAMediaFormat* mediacodec_jni_getOutputFormat(FFAMediaCodec* ctx)
++static FFAMediaFormat* mediacodec_jni_getFormat(FFAMediaCodec* ctx, jmethodID method)
+ {
+     FFAMediaFormat *ret = NULL;
+     JNIEnv *env = NULL;
+@@ -1693,7 +1695,7 @@ static FFAMediaFormat* mediacodec_jni_getOutputFormat(FFAMediaCodec* ctx)
+
+     JNI_GET_ENV_OR_RETURN(env, codec, NULL);
+
+-    mediaformat = (*env)->CallObjectMethod(env, codec->object, codec->jfields.get_output_format_id);
++    mediaformat = (*env)->CallObjectMethod(env, codec->object, method);
+     if (ff_jni_exception_check(env, 1, codec) < 0) {
+         goto fail;
+     }
+@@ -1705,6 +1707,19 @@ fail:
+     return ret;
+ }
+
++static FFAMediaFormat* mediacodec_jni_getInputFormat(FFAMediaCodec* ctx)
++{
++    FFAMediaCodecJni *codec = (FFAMediaCodecJni *)ctx;
++    jmethodID method = codec->jfields.get_input_format_id;
++    return method ? mediacodec_jni_getFormat(ctx, method) : NULL;
++}
++
++static FFAMediaFormat* mediacodec_jni_getOutputFormat(FFAMediaCodec* ctx)
++{
++    FFAMediaCodecJni *codec = (FFAMediaCodecJni *)ctx;
++    return mediacodec_jni_getFormat(ctx, codec->jfields.get_output_format_id);
++}
++
+ static int mediacodec_jni_infoTryAgainLater(FFAMediaCodec *ctx, ssize_t idx)
+ {
+     FFAMediaCodecJni *codec = (FFAMediaCodecJni *)ctx;
+@@ -1893,6 +1908,7 @@ static const FFAMediaCodec media_codec_jni = {
+     .queueInputBuffer = mediacodec_jni_queueInputBuffer,
+
+     .dequeueOutputBuffer = mediacodec_jni_dequeueOutputBuffer,
++    .getInputFormat = mediacodec_jni_getInputFormat,
+     .getOutputFormat = mediacodec_jni_getOutputFormat,
+
+     .releaseOutputBuffer = mediacodec_jni_releaseOutputBuffer,
+@@ -2327,6 +2343,15 @@ static ssize_t mediacodec_ndk_dequeueOutputBuffer(FFAMediaCodec* ctx, FFAMediaCo
+     return ret;
+ }
+
++static FFAMediaFormat* mediacodec_ndk_getInputFormat(FFAMediaCodec* ctx)
++{
++    FFAMediaCodecNdk *codec = (FFAMediaCodecNdk *)ctx;
++    AMediaFormat *(*get_format)(AMediaCodec *) =
++        dlsym(codec->libmedia, "AMediaCodec_getInputFormat");
++    AMediaFormat *format = get_format ? get_format(codec->impl) : NULL;
++    return format ? mediaformat_ndk_create(format) : NULL;
++}
++
+ static FFAMediaFormat* mediacodec_ndk_getOutputFormat(FFAMediaCodec* ctx)
+ {
+     FFAMediaCodecNdk *codec = (FFAMediaCodecNdk *)ctx;
+@@ -2476,6 +2501,7 @@ static const FFAMediaCodec media_codec_ndk = {
+     .queueInputBuffer = mediacodec_ndk_queueInputBuffer,
+
+     .dequeueOutputBuffer = mediacodec_ndk_dequeueOutputBuffer,
++    .getInputFormat = mediacodec_ndk_getInputFormat,
+     .getOutputFormat = mediacodec_ndk_getOutputFormat,
+
+     .releaseOutputBuffer = mediacodec_ndk_releaseOutputBuffer,
+diff --git a/libavcodec/mediacodec_wrapper.h b/libavcodec/mediacodec_wrapper.h
+index 86c6455..c32682d 100644
+--- a/libavcodec/mediacodec_wrapper.h
++++ b/libavcodec/mediacodec_wrapper.h
+@@ -200,6 +200,7 @@ struct FFAMediaCodec {
+     int (*queueInputBuffer)(FFAMediaCodec* codec, size_t idx, off_t offset, size_t size, uint64_t time, uint32_t flags);
+
+     ssize_t (*dequeueOutputBuffer)(FFAMediaCodec* codec, FFAMediaCodecBufferInfo *info, int64_t timeoutUs);
++    FFAMediaFormat* (*getInputFormat)(FFAMediaCodec* codec);
+     FFAMediaFormat* (*getOutputFormat)(FFAMediaCodec* codec);
+
+     int (*releaseOutputBuffer)(FFAMediaCodec* codec, size_t idx, int render);
+diff --git a/libavcodec/mediacodecenc.c b/libavcodec/mediacodecenc.c
+index 18ab6c3..aa066e6 100644
+--- a/libavcodec/mediacodecenc.c
++++ b/libavcodec/mediacodecenc.c
+@@ -64,6 +64,8 @@ typedef struct MediaCodecEncContext {
+     int fps;
+     int width;
+     int height;
++    int input_stride;
++    int input_rows;
+
+     uint8_t *extradata;
+     int extradata_size;
+@@ -376,6 +378,19 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
+         goto bailout;
+     }
+
++    if (avctx->pix_fmt == AV_PIX_FMT_NV12) {
++        FFAMediaFormat *input = s->codec->getInputFormat(s->codec);
++        int32_t stride = 0, rows = 0;
++        if (input) {
++            ff_AMediaFormat_getInt32(input, "stride", &stride);
++            ff_AMediaFormat_getInt32(input, "slice-height", &rows);
++            ff_AMediaFormat_delete(input);
++        }
++        // The codec may pad the input independently of the coded dimensions.
++        s->input_stride = FFMAX(stride, s->width);
++        s->input_rows = FFMAX(rows, s->height);
++    }
++
+     ret = mediacodec_init_bsf(avctx);
+     if (ret)
+         goto bailout;
+@@ -471,7 +486,7 @@ bailout:
+     return ret;
+ }
+
+-static void copy_frame_to_buffer(AVCodecContext *avctx, const AVFrame *frame, uint8_t *dst, size_t size)
++static int copy_frame_to_buffer(AVCodecContext *avctx, const AVFrame *frame, uint8_t *dst, size_t size)
+ {
+     MediaCodecEncContext *s = avctx->priv_data;
+     uint8_t *dst_data[4] = {};
+@@ -485,17 +500,22 @@ static void copy_frame_to_buffer(AVCodecContext *avctx, const AVFrame *frame, ui
+         dst_linesize[0] = s->width;
+         dst_linesize[1] = dst_linesize[2] = s->width / 2;
+     } else if (avctx->pix_fmt == AV_PIX_FMT_NV12) {
++        // Some devices omit the last row's trailing padding from capacity.
++        uint64_t uv = (uint64_t)s->input_stride * s->input_rows;
++        uint64_t end = uv + (uint64_t)s->input_stride * ((avctx->height - 1) / 2)
++                           + FFALIGN(avctx->width, 2);
++        if (!dst || end > size)
++            return AVERROR_EXTERNAL;
+         dst_data[0] = dst;
+-        dst_data[1] = dst + s->width * s->height;
+-
+-        dst_linesize[0] = s->width;
+-        dst_linesize[1] = s->width;
++        dst_data[1] = dst + uv;
++        dst_linesize[0] = dst_linesize[1] = s->input_stride;
+     } else {
+         av_assert0(0);
+     }
+
+     av_image_copy2(dst_data, dst_linesize, frame->data, frame->linesize,
+                    avctx->pix_fmt, avctx->width, avctx->height);
++    return 0;
+ }
+
+ static int mediacodec_send(AVCodecContext *avctx,
+@@ -535,7 +555,8 @@ static int mediacodec_send(AVCodecContext *avctx,
+
+     if (frame) {
+         input_buf = ff_AMediaCodec_getInputBuffer(codec, index, &input_size);
+-        copy_frame_to_buffer(avctx, frame, input_buf, input_size);
++        if (copy_frame_to_buffer(avctx, frame, input_buf, input_size) < 0)
++            return AVERROR_EXTERNAL;
+
+         pts = av_rescale_q(frame->pts, avctx->time_base, AV_TIME_BASE_Q);
+     } else {

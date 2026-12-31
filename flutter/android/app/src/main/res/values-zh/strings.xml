@@ -1,0 +1,3 @@
+<resources>
+    <string name="screen_capture_approval_required">请打开 RustDesk，授权屏幕采集后即可共享屏幕。</string>
+</resources>
